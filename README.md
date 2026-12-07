@@ -1,247 +1,328 @@
-# JMeter → InfluxDB → Grafana
+# Performance Testing Framework (JMeter + sitespeed.io → InfluxDB → Grafana + Jenkins)
 
-A Docker setup for watching JMeter load tests live in Grafana. JMeter's built-in **Backend Listener** pushes metrics into **InfluxDB 1.x** every 5 seconds, and Grafana charts them.
+A local, Docker Compose–based performance testing framework for **backend load testing** (Apache JMeter) and **frontend performance measurement** (sitespeed.io), with unified live dashboards in **Grafana**, request-level **failure traces**, **run-to-run comparison**, a static **HTML reports server**, and a **Jenkins** CI pipeline configured as code.
 
 ```
-┌──────────┐  HTTP line protocol   ┌────────────┐   InfluxQL   ┌──────────┐
-│  JMeter  │ ────────────────────▶ │  InfluxDB  │ ◀─────────── │ Grafana  │ ◀── you (browser)
-│ (docker) │  /write?db=jmeter     │   :8086    │              │  :3000   │
-└──────────┘                       └────────────┘              └──────────┘
-      │
-      └── load ──▶ https://blazedemo.com  (public demo site for load-testing practice)
+                         ┌─────────────────────┐
+                         │  Jenkins CI (:8080) │  runs jmeter / sitespeed / both
+                         └──────────┬──────────┘
+                                    │ (or `docker compose run --rm ...`)
+                 ┌──────────────────┴──────────────────┐
+                 ▼                                     ▼
+        ┌────────────────┐                    ┌────────────────┐
+        │ JMeter 5.6.3   │                    │ sitespeed.io   │
+        │ (backend load) │                    │ (frontend CWV) │
+        └───────┬────────┘                    └───────┬────────┘
+                │ metrics + failure traces            │ custom InfluxDB plugin
+                │ (tagged with runId)                 │ (tagged with runId)
+                └──────────────────┬──────────────────┘
+                                   ▼
+                         ┌───────────────────┐    InfluxQL    ┌──────────────────┐
+                         │  InfluxDB 1.12.2  │ ◀───────────── │  Grafana 13.1.1  │ ◀── browser (:3000)
+                         │      (:8086)      │                │  (5 dashboards)  │
+                         └───────────────────┘                └──────────────────┘
+
+        ./results/ ──▶ nginx reports server (:8081)  (JMeter HTML + sitespeed.io reports)
+        demo-api   ──▶ local go-httpbin (:8090)      (target for api-demo.jmx)
 ```
 
-| Component | Version | Why this version |
-|-----------|---------|------------------|
-| Apache JMeter | 5.6.3 (Java 21) | Latest JMeter release |
-| InfluxDB | 1.12.2 | JMeter's built-in listener writes to the 1.x `/write?db=` API. **Don't use `influxdb:latest`**: that tag is InfluxDB 3. |
-| Grafana | 13.1.1 | Current Grafana release line |
+## Components & Ports
 
-### Why InfluxDB 1.x, and not `influxdb:latest`?
+All host ports are bound to `127.0.0.1` only.
 
-JMeter's built-in InfluxDB Backend Listener was designed for InfluxDB 1.x, and everything in this setup follows that model:
+| Service | Image / Version | Host URL | Credentials / Notes |
+|---------|-----------------|----------|---------------------|
+| **Grafana** | `grafana/grafana:13.1.1` | http://localhost:3000 | `admin` / `admin` · 5 provisioned dashboards |
+| **Jenkins** | `jenkins/jenkins:2.580.2-lts-jdk21` | http://localhost:8080 | `admin` / `admin` · configured via JCasC (`jenkins/casc.yaml`) |
+| **Reports** | `nginx:1.30.6-alpine` | http://localhost:8081 | Serves `./results/` read-only (JMeter & sitespeed.io HTML reports) |
+| **InfluxDB** | `influxdb:1.12.2` | http://localhost:8086 | Database `jmeter` · auth disabled (local use) |
+| **Demo API** | `mccutchen/go-httpbin:2.26.0` | http://localhost:8090 | Local REST API target for `api-demo.jmx` |
+| **JMeter** | Apache JMeter `5.6.3` (Java 21) | *(on-demand container)* | Profile `test` · `docker compose run --rm jmeter` |
+| **sitespeed.io** | `sitespeedio/sitespeed.io:42.10.0` | *(on-demand container)* | Profile `test` · `docker compose run --rm sitespeed` |
 
-- JMeter writes metrics to `http://influxdb:8086/write?db=jmeter`. That's a plain database name, with no organization, bucket or token.
-- The `INFLUXDB_DB=jmeter` setting creates that database automatically on first start. This variable exists only in the 1.x image.
-- The Grafana dashboard queries use **InfluxQL**, which is native to 1.x. So does community dashboard 5496.
+> **Why InfluxDB 1.12.2 (and not `influxdb:latest`)?**
+> `influxdb:latest` points to InfluxDB 3. JMeter's built-in `InfluxdbBackendListenerClient`, the custom sitespeed.io plugin, and all Grafana InfluxQL queries target the InfluxDB 1.x `/write?db=jmeter` API and `INFLUXDB_DB=jmeter` auto-init variable. Keep InfluxDB pinned to 1.x.
 
-The InfluxDB docs warn that the `influxdb:latest` tag now points to **InfluxDB 3**. With `latest`, this compose setup would break:
-
-- `INFLUXDB_DB` is ignored, so the `jmeter` database is never created and the health check never passes.
-- InfluxDB 3 expects token-based authentication, which this setup doesn't configure.
-- The command-line tool and setup steps are different, so the `influx -execute "CREATE DATABASE jmeter"` commands in this README would no longer apply.
-- Even if it worked today, `latest` can move to a new major version without warning. Pinning `1.12.2` keeps the stack reproducible.
-
-**Can a newer InfluxDB work?** Yes, with extra setup. JMeter 5.6.3 can write to InfluxDB 2.x through the Backend Listener's `influxdbToken` parameter and a URL that includes `bucket` and `org`. InfluxDB 2.x and 3 also offer 1.x-compatible endpoints. Either route means creating tokens and an organization and bucket (or database), then reconfiguring the Grafana data source. That's extra work with little benefit for a local monitoring setup. This repo has been tested only with InfluxDB 1.x.
-
-## What's in the repo
+## Repository Layout
 
 ```
 .
-├── docker-compose.yml                  # influxdb + grafana (+ jmeter, run on demand)
-├── .env                                # ports/credentials/test settings (local defaults)
+├── docker-compose.yml                  # Full stack (5 always-on + 2 on-demand "test" profile services)
+├── .env                                # Local defaults (credentials, DOCKER_GID, test parameters)
 ├── jmeter/
-│   ├── Dockerfile                      # JMeter 5.6.3, checksum-verified download
-│   └── test-plans/blazedemo.jmx        # example plan with an InfluxDB Backend Listener
+│   ├── Dockerfile                      # JMeter 5.6.3 (SHA-512 verified) + curl + run-test.sh
+│   ├── run-test.sh                     # Wrapper: generates RUN_ID, records test_runs, runs JMeter, checks MAX_ERROR_PCT
+│   └── test-plans/
+│       ├── blazedemo.jmx               # Public website booking flow (https://blazedemo.com)
+│       ├── api-demo.jmx                # Local REST API flow against demo-api (includes ~10% simulated errors)
+│       └── lib/failure-trace.groovy    # JSR223 Listener writing failed request/response details to InfluxDB
+├── sitespeed/
+│   ├── run-sitespeed.sh                # Wrapper: resolves URLs/RUN_ID and invokes sitespeed.io with InfluxDB plugin
+│   ├── plugins/influxdb/index.js       # Custom sitespeed.io plugin writing to `sitespeed` and `test_runs`
+│   └── urls/blazedemo.txt              # Example URL list with page aliases
 ├── grafana/
-│   ├── provisioning/datasources/       # auto-connects Grafana to InfluxDB
-│   ├── provisioning/dashboards/        # auto-loads dashboards from grafana/dashboards
-│   └── dashboards/jmeter-dashboard.json
-└── results/                            # created at runtime: results.jtl, jmeter.log, html-report/
+│   ├── provisioning/
+│   │   ├── datasources/influxdb.yml    # Auto-connects InfluxDB (`uid: influxdb-jmeter`)
+│   │   └── dashboards/performance.yml  # Auto-loads dashboards into the "Performance" folder (30 s poll)
+│   └── dashboards/
+│       ├── performance-overview.json   # Home dashboard: all runs, status, links to dashboards & reports
+│       ├── jmeter-dashboard.json       # Backend load test (JMeter)
+│       ├── sitespeed-dashboard.json    # Frontend performance (sitespeed.io)
+│       ├── run-comparison.json         # Side-by-side baseline vs. candidate comparison
+│       └── request-trace.json          # Full request/response & trace id viewer for failed samples
+├── jenkins/
+│   ├── Dockerfile                      # Jenkins LTS + Docker CLI + pinned plugins
+│   ├── plugins.txt                     # Pinned Jenkins plugin versions
+│   ├── casc.yaml                       # Configuration as Code (admin user + `performance-test` job)
+│   ├── Jenkinsfile                     # Parallel backend/frontend pipeline with error-rate gate & Grafana links
+│   └── run-test-container.sh           # Launches sibling jmeter/sitespeed containers on `perf-net`
+├── reports/
+│   └── nginx.conf                      # Static directory-listing config for `./results`
+└── results/                            # Gitignored runtime output: `jmeter/<RUN_ID>/` & `sitespeed/<RUN_ID>/`
 ```
 
 ---
 
-## Getting started from scratch
+## Quick Start (Under 15 Minutes)
 
 ### 0. Prerequisites
 
-- Docker Desktop (Windows/macOS) or Docker Engine with the Compose plugin (Linux). Check with:
+- Docker Desktop (Windows/macOS) or Docker Engine with Compose v2 (Linux):
   ```bash
   docker --version
   docker compose version
   ```
-- Ports **3000** (Grafana) and **8086** (InfluxDB) free on your machine. Both are bound to `127.0.0.1` only.
-- Internet access, because the test sends requests to `https://blazedemo.com`.
+- Ports **3000**, **8080**, **8081**, **8086**, and **8090** available on `localhost`.
+- **Linux only:** set `DOCKER_GID` in `.env` to the group ID owning `/var/run/docker.sock` so Jenkins can launch test containers:
+  ```bash
+  stat -c %g /var/run/docker.sock
+  ```
 
-### 1. Start the stack (one command)
-
-From the project folder:
+### 1. Start the stack
 
 ```bash
 docker compose up -d
 ```
 
-This starts InfluxDB and Grafana. Grafana waits until InfluxDB is healthy. Check that both are running:
+This builds the Jenkins image on first start and launches `influxdb`, `grafana`, `reports`, `demo-api`, and `jenkins`. Verify all five containers are running (and `influxdb` is `healthy`):
 
 ```bash
 docker compose ps
 ```
 
-Both containers should show `Up`, and `influxdb` should show `(healthy)`.
+### 2. Run a backend load test (JMeter)
 
-### 2. Create the InfluxDB database for JMeter
-
-The database `jmeter` is **created automatically** on first start (`INFLUXDB_DB=jmeter` in `docker-compose.yml`). To check it, or to create it by hand:
+To run the local API demo plan (no internet needed, includes ~10% simulated 500/503 errors on checkout so you can test failure traces immediately):
 
 ```bash
-# list databases (you should see "jmeter")
-docker compose exec influxdb influx -execute "SHOW DATABASES"
-
-# create it manually (safe to run again; does nothing if it already exists)
-docker compose exec influxdb influx -execute "CREATE DATABASE jmeter"
+# bash / zsh
+TEST_PLAN=api-demo.jmx DURATION=30 docker compose run --rm jmeter
+```
+```powershell
+# PowerShell
+$env:TEST_PLAN="api-demo.jmx"; $env:DURATION=30; docker compose run --rm jmeter
 ```
 
-### 3. Open Grafana and connect it to InfluxDB
-
-1. Open **http://localhost:3000**.
-2. Log in as **admin / admin**. You can skip the prompt to change the password, or change it there.
-
-The InfluxDB data source is **already connected** through provisioning (`grafana/provisioning/datasources/influxdb.yml`). To check it, go to **Connections → Data sources → InfluxDB-JMeter → Save & test**. You should see *"datasource is working"*.
-
-<details>
-<summary>Prefer to connect it manually? (or to connect another Grafana)</summary>
-
-1. **Connections → Data sources → Add data source → InfluxDB**
-2. Fill in:
-   | Field | Value |
-   |-------|-------|
-   | Query language | **InfluxQL** |
-   | URL | `http://influxdb:8086` (from inside Docker) or `http://localhost:8086` (Grafana running on your host) |
-   | Database | `jmeter` |
-   | User / Password | leave empty (auth is disabled in this local setup) |
-   | HTTP Method | `GET` |
-   | Min time interval | `5s` |
-3. Click **Save & test**.
-
-</details>
-
-### 4. Import the Grafana dashboard
-
-The dashboard **JMeter Load Test (InfluxDB)** is loaded automatically into the **JMeter** folder (**Dashboards → JMeter**).
-
-To import it by hand, for example into another Grafana:
-
-1. **Dashboards → New → Import**
-2. **Upload dashboard JSON file**, then select `grafana/dashboards/jmeter-dashboard.json`
-3. Click **Import**. The dashboard has a *Data source* dropdown at the top, so it works with any InfluxDB (InfluxQL) data source.
-
-**Alternative: community dashboard.** On the Import screen, enter ID **`5496`** ("Apache JMeter Dashboard using Core InfluxdbBackendListenerClient"), click **Load**, pick the InfluxDB data source, and click **Import**. It reads the same `jmeter` measurement.
-
-### 5. Run the example JMeter test
+Or run the default BlazeDemo website booking plan (`blazedemo.jmx`, 5 users, 120 s):
 
 ```bash
 docker compose run --rm jmeter
 ```
 
-The first run builds the JMeter image, which takes about a minute. By default the test runs **5 users** for **120 s** with a 10 s ramp-up. Each user goes through the BlazeDemo flight-booking flow:
+> Keep `THREADS` low for `blazedemo.jmx` — `https://blazedemo.com` is a shared public demo site.
 
-| Step | Request | Check |
-|------|---------|-------|
-| 01 Home page | `GET /` | "Welcome to the Simple Travel Agency!" |
-| 02 Find flights | `POST /reserve.php` | "Flights from Paris to Buenos Aires" |
-| 03 Choose flight | `POST /purchase.php` | "Your flight from TLV to SFO has been reserved." |
-| 04 Purchase flight | `POST /confirmation.php` | "Thank you for your purchase today!" |
+The first JMeter run builds the JMeter image (~1 minute). When it finishes, JMeter writes `results.jtl`, `jmeter.log`, and `html-report/index.html` to `results/jmeter/<RUN_ID>/`.
 
-Each user waits 1–3 s between requests. Leave the user count low. BlazeDemo is a shared public site.
+### 3. Run a frontend test (sitespeed.io)
 
-Override settings for a single run:
+```bash
+docker compose run --rm sitespeed
+```
+
+By default this tests the URLs in `sitespeed/urls/blazedemo.txt` (3 iterations in Chrome, native connectivity) and writes the HTML report to `results/sitespeed/<RUN_ID>/index.html`.
+
+Override with a custom URL list or inline URLs:
 
 ```bash
 # bash / zsh
-THREADS=10 DURATION=300 docker compose run --rm jmeter
+SITESPEED_URLS="https://blazedemo.com/" SITESPEED_ITERATIONS=2 docker compose run --rm sitespeed
 ```
 ```powershell
 # PowerShell
-$env:THREADS=10; $env:DURATION=300; docker compose run --rm jmeter
+$env:SITESPEED_URLS="https://blazedemo.com/"; $env:SITESPEED_ITERATIONS=2; docker compose run --rm sitespeed
 ```
 
-Available settings (defaults are in `.env`): `THREADS`, `RAMPUP`, `DURATION` (seconds), `APPLICATION` (the tag used to filter in Grafana), `TEST_TITLE` (the annotation text), and `TEST_PLAN` (a file in `jmeter/test-plans/`).
+### 4. View results in Grafana
 
-### 6. Watch the results
-
-Open the dashboard in Grafana while the test runs. It refreshes every 5 s and shows:
-
-- Total requests, failed requests, error rate, average and 95th-percentile response time, and peak users
-- Throughput (requests/s and errors/s) and active users over time
-- Average and 95th-percentile response time per transaction, and throughput per transaction
-- Network traffic sent and received
-- A per-transaction summary table and an errors-by-response-code table
-- Purple markers at test **start** and **end**
-
-Use the **Application** and **Transaction** dropdowns at the top to filter.
-
-When the run finishes, JMeter also writes:
-- `results/results.jtl`: raw sample results
-- `results/jmeter.log`: the JMeter log
-- `results/html-report/index.html`: JMeter's static HTML report, which you can open in a browser
+1. Open **http://localhost:3000** and log in with **admin / admin**.
+2. The home page is **Performance overview**, listing every backend and frontend run with status, metrics, and direct links to the detail dashboards and HTML reports.
 
 ---
 
-## How the Backend Listener is configured
+## Core Concepts
 
-In `jmeter/test-plans/blazedemo.jmx` → **InfluxDB Backend Listener**:
+### Run IDs & Unified Runs
 
-| Parameter | Value |
-|-----------|-------|
-| Implementation | `org.apache.jmeter.visualizers.backend.influxdb.InfluxdbBackendListenerClient` |
-| influxdbMetricsSender | `org.apache.jmeter.visualizers.backend.influxdb.HttpMetricsSender` |
-| influxdbUrl | `${__P(influxdb.url,http://localhost:8086/write?db=jmeter)}` |
-| application | `${__P(application,blazedemo)}` |
-| measurement | `jmeter` |
-| summaryOnly | `false` (send metrics for each transaction, not just the total) |
-| samplersRegex | `.*` |
-| percentiles | `90;95;99` |
-| testTitle | `${__P(testTitle,BlazeDemo load test)}` |
+Every test execution gets a `RUN_ID` (default: UTC timestamp `YYYYMMDD-HHMMSS`; Jenkins formats it as `YYYYMMDD-HHMMSS-b<BUILD_NUMBER>[-<RUN_LABEL>]`). Every metric in InfluxDB (`jmeter`, `failures`, `sitespeed`, `test_runs`) is tagged with `runId`, and HTML reports are stored under `results/<tool>/<RUN_ID>/`.
 
-In Docker, `-Jinfluxdb.url=http://influxdb:8086/write?db=jmeter` is passed by `docker-compose.yml`. When you run the plan from a **JMeter GUI on your own machine**, the default `http://localhost:8086/...` reaches the same InfluxDB through the published port.
-
-**Adding the listener to your own test plan:** right-click the Test Plan, then **Add → Listener → Backend Listener**. Choose the `InfluxdbBackendListenerClient` implementation and set the parameters above. Save the `.jmx` in `jmeter/test-plans/` and run it with `TEST_PLAN=your-plan.jmx docker compose run --rm jmeter`.
-
-### What ends up in InfluxDB
-
-- Measurement `jmeter` with tags `application`, `transaction`, and `statut` (`ok` / `ko` / `all`):
-  - `transaction=all` holds the totals across all transactions. Its fields are `count`, `countError`, `hit`, `avg`, `min`, `max`, `pct90.0`, `pct95.0`, `pct99.0`, `rb`, and `sb`.
-  - `transaction=internal` holds thread counts: `minAT`, `maxAT`, `meanAT`, `startedT`, and `endedT`.
-  - Errors are written with extra `responseCode` and `responseMessage` tags.
-- Measurement `events` holds the test start and end annotations (field `text`).
-
-Try it yourself:
+To link a local backend run and frontend run into a single combined run in Grafana, pass the same `RUN_ID` to both:
 
 ```bash
-docker compose exec influxdb influx -database jmeter -execute "SHOW MEASUREMENTS"
-docker compose exec influxdb influx -database jmeter -execute "SELECT * FROM jmeter WHERE transaction='all' ORDER BY time DESC LIMIT 5"
+# bash / zsh
+RUN_ID=release-1.4 TEST_PLAN=blazedemo.jmx DURATION=60 docker compose run --rm jmeter
+RUN_ID=release-1.4 docker compose run --rm sitespeed
 ```
+```powershell
+# PowerShell
+$env:RUN_ID="release-1.4"; $env:TEST_PLAN="blazedemo.jmx"; $env:DURATION=60; docker compose run --rm jmeter
+$env:RUN_ID="release-1.4"; docker compose run --rm sitespeed
+```
+
+### Grafana Dashboards
+
+All five dashboards are provisioned automatically in the **Performance** folder:
+
+| Dashboard | UID | What it shows |
+|-----------|-----|---------------|
+| **Performance overview** *(Home)* | `perf-overview` | Registry of all JMeter and sitespeed.io runs (`test_runs`), pass/fail status, duration, and one-click links to detail dashboards, comparison, and HTML reports. |
+| **Backend load test (JMeter)** | `jmeter-influxdb` | Live and historical throughput, active users, error rate, avg/p90/p95/p99 response times, per-transaction breakdown, network traffic, errors by status code, and drill-down links to failure traces. |
+| **Frontend performance (sitespeed.io)** | `sitespeed-influxdb` | Core Web Vitals (TTFB, FCP, LCP, CLS, TBT), Visual Metrics (SpeedIndex, VisualComplete 85/95/99), transfer size & request counts by content type, long tasks, and Coach scores per page. |
+| **Run comparison** | `run-comparison` | Overlays any **baseline** and **candidate** `runId` on a shared elapsed-time axis with Δ and Δ% per metric, per JMeter transaction, and per frontend page. |
+| **Request trace** | `request-trace` | Full request/response inspection for any failed JMeter sample: URL, method, status, assertion failure message, timings, redirect chain, W3C `traceparent` trace id, headers, and bodies. |
+
+### Failure Traces & W3C `traceparent`
+
+Both example JMeter plans include:
+- An **HTTP Header Manager** that attaches a fresh W3C `traceparent` header to every request (`00-<32-hex-trace-id>-<16-hex-span-id>-01`).
+- A **JSR223 Listener** running `jmeter/test-plans/lib/failure-trace.groovy`.
+
+Whenever a sample fails, the listener writes a point to the InfluxDB `failures` measurement containing the request/response headers and bodies, assertion messages, redirect chain, timings, and extracted `traceId`. Clicking a failure in the **Backend load test** dashboard opens the **Request trace** dashboard directly for that sample.
+
+Optional JMeter properties (pass as extra args to `docker compose run --rm jmeter`):
+- `-JfailureTrace.max=500` — cap traces per run to protect InfluxDB during error storms (default `500`).
+- `-JfailureTrace.bodyChars=10000` — max characters kept per request/response body (default `10000`).
+
+### Run Comparison
+
+Open **Run comparison** (`http://localhost:3000/d/run-comparison`) or click **Compare in Grafana** from a Jenkins build description:
+1. Select a **Baseline** and **Candidate** `runId` at the top.
+2. Compare backend latency, throughput, error %, and frontend Core Web Vitals side-by-side — even if the two runs happened hours or days apart.
+
+### Reports Server
+
+The `reports` nginx container serves `./results/` read-only at **http://localhost:8081** with directory browsing enabled:
+- JMeter HTML reports: `http://localhost:8081/jmeter/<RUN_ID>/html-report/index.html`
+- sitespeed.io reports: `http://localhost:8081/sitespeed/<RUN_ID>/index.html`
 
 ---
 
-## Day-to-day commands
+## Running Tests via Jenkins
 
-| What | Command |
+1. Open **http://localhost:8080** and log in with **admin / admin**.
+2. Open the pre-configured **performance-test** job and click **Build with Parameters**.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `TEST_TYPE` | `backend` | `backend` (JMeter), `frontend` (sitespeed.io), or `both` (runs in parallel under one `RUN_ID`; sitespeed waits `RAMPUP` seconds so frontend is measured under load) |
+| `TEST_PLAN` | `blazedemo.jmx` | Plan file in `jmeter/test-plans/` (`blazedemo.jmx`, `api-demo.jmx`, ...) |
+| `THREADS` | `5` | JMeter virtual users |
+| `RAMPUP` | `10` | JMeter ramp-up time (seconds) |
+| `DURATION` | `120` | JMeter test duration (seconds) |
+| `TARGET_HOST` | *(empty)* | Override target host in the plan (empty = plan default) |
+| `MAX_ERROR_PCT` | `5` | Mark the build **UNSTABLE** if JMeter error % exceeds this threshold |
+| `SITESPEED_URLS` | `blazedemo.txt` | URL file in `sitespeed/urls/`, or space-separated URLs |
+| `SITESPEED_ITERATIONS` | `3` | Page loads per URL |
+| `RUN_LABEL` | *(empty)* | Optional suffix appended to `RUN_ID` (e.g., `release-1.4`) |
+
+When a build finishes, its description includes direct links to **Compare in Grafana**, the **Backend / Frontend dashboards**, and the **HTML reports** on port `8081`. JMeter results are also archived as Jenkins build artifacts.
+
+> **After editing `jenkins/casc.yaml` or `jenkins/Jenkinsfile`:** reload the configuration via **Manage Jenkins → Configuration as Code → Reload existing configuration**, or restart the container with `docker compose restart jenkins`.
+
+---
+
+## Configuration Reference
+
+Settings default from `.env` and can be overridden per run via environment variables.
+
+### Backend (JMeter)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TEST_PLAN` | `blazedemo.jmx` | File in `jmeter/test-plans/` |
+| `THREADS` | `5` | Virtual users (`-Jthreads`) |
+| `RAMPUP` | `10` | Ramp-up seconds (`-Jrampup`) |
+| `DURATION` | `120` | Test duration seconds (`-Jduration`) |
+| `TARGET_HOST` / `TARGET_PORT` / `TARGET_PROTOCOL` | *(plan default)* | Override target (`-Jhost`, `-Jport`, `-Jprotocol`) |
+| `MAX_ERROR_PCT` | *(empty)* | Exit with code `2` (Jenkins `UNSTABLE`) if error % exceeds this |
+| `RUN_ID` | UTC timestamp | Tag applied to all metrics and output folders |
+| `APPLICATION` | plan basename | Application tag in InfluxDB / Grafana |
+| `TEST_TITLE` | `<app> load test` | Annotation text |
+
+### Frontend (sitespeed.io)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SITESPEED_URLS` | `blazedemo.txt` | File in `sitespeed/urls/` or space-separated `http(s)://` URLs |
+| `SITESPEED_ITERATIONS` | `3` | Iterations per URL |
+| `SITESPEED_BROWSER` | `chrome` | Browser (`chrome` or `firefox`) |
+| `SITESPEED_CONNECTIVITY` | `native` | Network profile (`native`, `cable`, `4g`, `3g`, ...) |
+| `RUN_ID` / `APPLICATION` / `TEST_TITLE` | auto | Same tagging behavior as JMeter |
+
+### Adding Your Own Test Plan or URL List
+
+- **JMeter:** place your `.jmx` file in `jmeter/test-plans/`. To integrate with all five dashboards, include:
+  1. **Backend Listener** (`InfluxdbBackendListenerClient`) with `influxdbUrl=${__P(influxdb.url,http://localhost:8086/write?db=jmeter)}`, `application=${__P(application,my-app)}`, `measurement=jmeter`, `summaryOnly=false`, `percentiles=90;95;99`, `testTitle=${__P(testTitle,My load test)}`, and custom tag `TAG_runId=${__P(runId,adhoc)}`.
+  2. **JSR223 Listener** (Groovy) with Script File set to `lib/failure-trace.groovy`.
+  3. **HTTP Header Manager** setting `traceparent` if you want W3C trace IDs correlated in **Request trace**.
+- **sitespeed.io:** add a `.txt` file in `sitespeed/urls/` with one `URL [optional_alias]` per line (see `sitespeed/urls/blazedemo.txt`), then run `SITESPEED_URLS=your-app.txt docker compose run --rm sitespeed`.
+
+---
+
+## Day-to-Day Commands
+
+| Task | Command |
 |------|---------|
-| Start InfluxDB + Grafana | `docker compose up -d` |
-| Run the test | `docker compose run --rm jmeter` |
-| Follow the logs | `docker compose logs -f influxdb grafana` |
-| Stop (keep data) | `docker compose down` |
-| Stop and **delete all data** | `docker compose down -v` |
-| Clear test data only | `docker compose exec influxdb influx -execute "DROP DATABASE jmeter; CREATE DATABASE jmeter"` |
-| Rebuild the JMeter image | `docker compose build jmeter` |
+| Start the stack | `docker compose up -d` |
+| Run JMeter (default plan) | `docker compose run --rm jmeter` |
+| Run JMeter against local demo API | `TEST_PLAN=api-demo.jmx docker compose run --rm jmeter` |
+| Run sitespeed.io | `docker compose run --rm sitespeed` |
+| Follow service logs | `docker compose logs -f influxdb grafana jenkins` |
+| Reload Jenkins after `casc.yaml` / `Jenkinsfile` edit | `docker compose restart jenkins` |
+| Rebuild JMeter or Jenkins image | `docker compose build jmeter` / `docker compose build jenkins` |
+| Stop stack (keep data) | `docker compose down` |
+| Stop stack and **delete all volumes** | `docker compose down -v` |
+| Clear InfluxDB metrics only | `docker compose exec influxdb influx -execute "DROP DATABASE jmeter; CREATE DATABASE jmeter"` |
+| Inspect InfluxDB measurements | `docker compose exec influxdb influx -database jmeter -execute "SHOW MEASUREMENTS"` |
+
+---
 
 ## Troubleshooting
 
-- **Dashboard is empty.** Check that the time range (top right) covers the test run and that the **Application** dropdown has a value. If the dropdown is empty, no data has arrived yet. Look in `results/jmeter.log` for `InfluxdbBackendListenerClient` or HTTP errors.
-- **The dashboard doesn't appear right after `up -d`.** Grafana scans the dashboards folder every 30 s. Wait a moment, then reload the page.
-- **`port is already allocated`.** Another process is using 3000 or 8086. Stop it, or change the left-hand port in `docker-compose.yml` (for example `"127.0.0.1:3001:3000"`).
-- **The test shows many errors.** BlazeDemo may be slow or down. Open https://blazedemo.com in a browser, and lower `THREADS`.
-- **Grafana password.** It is read from `.env` (`GRAFANA_ADMIN_PASSWORD`) only when Grafana first creates its data volume. To reset it, run `docker compose down -v` and start again.
+- **Jenkins fails with `permission denied` on `/var/run/docker.sock` (Linux):**
+  Docker Desktop uses GID `0`, but Linux hosts typically use a `docker` group GID (e.g., `999`). Find it with `stat -c %g /var/run/docker.sock`, set `DOCKER_GID=<gid>` in `.env`, and recreate Jenkins with `docker compose up -d jenkins`.
+- **Changes to `jenkins/casc.yaml` or `jenkins/Jenkinsfile` do not appear in Jenkins:**
+  Jenkins loads `casc.yaml` (which embeds `Jenkinsfile`) at startup. Go to **Manage Jenkins → Configuration as Code → Reload existing configuration** or run `docker compose restart jenkins`.
+- **Dashboards are empty or a run does not appear:**
+  Check the time range (top right) and the **Application** / **Run** dropdowns. If a JMeter run has no data, inspect `results/jmeter/<RUN_ID>/jmeter.log` for `InfluxdbBackendListenerClient` or connection errors. For sitespeed.io, check the container output for `sitespeedio.plugin.influxdb` errors.
+- **Edited dashboard JSON does not update immediately:**
+  Grafana polls `grafana/dashboards/` every 30 seconds. Wait 30 s and refresh the browser.
+- **`port is already allocated`:**
+  Another service is using `3000`, `8080`, `8081`, `8086`, or `8090`. Stop it or remap the host-side port in `docker-compose.yml` (e.g., `"127.0.0.1:3001:3000"`).
+- **`api-demo.jmx` shows ~10% errors:**
+  Expected — step 04 (`Checkout`) calls `/status/200:0.9,500:0.05,503:0.05` on `demo-api` to generate sample failures for the **Request trace** dashboard.
+- **High errors on `blazedemo.jmx`:**
+  `https://blazedemo.com` is a shared public site and may throttle or be down. Lower `THREADS` or switch to `TEST_PLAN=api-demo.jmx`.
+- **Resetting Grafana or Jenkins admin passwords:**
+  `GRAFANA_ADMIN_PASSWORD` is only applied when `grafana-data` is created; run `docker compose down -v` and `docker compose up -d` to reinitialize volumes. For Jenkins, updating `JENKINS_ADMIN_PASSWORD` in `.env` and restarting applies via JCasC.
 
-## Security notes
+---
 
-This setup is for **local use**. InfluxDB authentication is off, Grafana uses `admin/admin`, and both ports are bound to `127.0.0.1`. Before you expose it anywhere, set `INFLUXDB_HTTP_AUTH_ENABLED=true` with admin and write users (see the InfluxDB Docker docs below), add the credentials to the data source, and change the Grafana password.
+## Security Notes
 
-## References
+This stack is designed for **local development and evaluation**:
+- InfluxDB authentication is disabled.
+- Grafana and Jenkins use default `admin` / `admin` credentials.
+- Jenkins mounts `/var/run/docker.sock` to spawn sibling test containers (equivalent to root access on the host Docker engine).
+- Failure traces store raw request/response headers and bodies in InfluxDB without redaction — do not run against environments using production credentials or personal data.
 
-- JMeter downloads: https://jmeter.apache.org/download_jmeter.cgi
-- JMeter real-time results and Backend Listener: https://jmeter.apache.org/usermanual/realtime-results.html
-- InfluxDB v1 in Docker: https://docs.influxdata.com/influxdb/v1/introduction/install/docker/
-- Grafana dashboard 5496: https://grafana.com/grafana/dashboards/5496
+All ports are bound to `127.0.0.1`. Do not expose this stack to a shared network without enabling InfluxDB authentication, replacing default credentials, securing Docker access, and adding header/body redaction.

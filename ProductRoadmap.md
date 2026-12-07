@@ -1,6 +1,6 @@
 # Product Roadmap: Performance Testing Framework
 
-Last updated: 2026-11-08 · Branch: `Performance-testing-framework`
+Last updated: 2026-12-07 · Branch: `Performance-testing-framework`
 
 ## 1. Where the product stands today
 
@@ -50,10 +50,10 @@ A local, Docker Compose based framework for load testing backend APIs and measur
 
 | ID | Item | Description | Impact | Dev (h) | Test (h) | Depends on |
 |----|------|-------------|--------|---------|----------|------------|
-| P0-1 | Documentation refresh | Rewrite README for the full stack: Jenkins, sitespeed.io, run ids, failure traces, comparison, reports server, ports, troubleshooting (Docker socket GID on Linux, Jenkins reload). Update CLAUDE.md: `test_runs` / `failures` / `sitespeed` schema, parameter flow `.env` → compose environment → wrapper → `-J` properties. | H | 6 | 2 | – |
+| ~~P0-1~~ | ~~Documentation refresh~~ | ~~Rewrite README for the full stack: Jenkins, sitespeed.io, run ids, failure traces, comparison, reports server, ports, troubleshooting (Docker socket GID on Linux, Jenkins reload). Update CLAUDE.md: `test_runs` / `failures` / `sitespeed` schema, parameter flow `.env` → compose environment → wrapper → `-J` properties.~~ | ~~H~~ | ~~6~~ | ~~2~~ | ~~–~~ |
 | P0-2 | Dashboard generator in repo | Move the Python dashboard generator into `tools/dashboards/` with a single `generate` command. Regenerate all JSON, which ships the pending request-trace layout fix. | H | 4 | 2 | – |
 | P0-3 | Visual dashboard check | Screenshot-check all five dashboards with real data, the frontend dashboard especially. Fix what turns up: column widths, units, empty states. | M | 3 | 3 | P0-2 |
-| P0-4 | Repository hygiene | Untrack `results/` (`git rm -r --cached results`), commit the v1 work on the feature branch, open a PR to `main`. | H | 1 | 1 | P0-1 |
+| ~~P0-4~~ | ~~Repository hygiene~~ | ~~Untrack `results/` (`git rm -r --cached results`), commit the v1 work on the feature branch, open a PR to `main`.~~ | ~~H~~ | ~~1~~ | ~~1~~ | ~~P0-1~~ |
 | P0-5 | Redaction in failure traces | Mask `Authorization`, `Cookie`, `Set-Cookie` and `X-API-Key` headers by default. Add a configurable regex list for body fields (`password`, `token`, card numbers) via `failureTrace.redact`. Document the behavior. | H | 6 | 4 | – |
 | P0-6 | Framework smoke test | Add `scripts/smoke-test.sh`: validate the compose file, JSON-lint the dashboards, run shellcheck on the wrapper scripts, then run a 20-second api-demo test and assert that `jmeter`, `failures` and `test_runs` points exist. Run it in Jenkins on changes to this repo. | H | 8 | 4 | P0-4 |
 | | **Phase 0 total** | | | **28** | **16** | |
@@ -106,7 +106,7 @@ A local, Docker Compose based framework for load testing backend APIs and measur
 | | **All** | **25** | **234** | **136** | **370** |
 
 ### Recommended next five items
-1. **P0-4 + P0-1:** commit the work and document it. Nothing else matters if the work is lost or nobody can set it up.
+1. ~~**P0-4 + P0-1:** commit the work and document it. Nothing else matters if the work is lost or nobody can set it up.~~
 2. **P0-5 redaction:** close the data-exposure risk before the framework is pointed at real APIs.
 3. **P0-2 / P0-3:** fix the request-trace layout and make dashboards maintainable.
 4. **P0-6 smoke test:** a safety net for everything that follows.
